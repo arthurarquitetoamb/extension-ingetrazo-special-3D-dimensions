@@ -1,105 +1,203 @@
-[README_special_dimensions_3d.md](https://github.com/user-attachments/files/35002275/README_special_dimensions_3d.md)
-# Special 3D Dimensions for IngeTrazo
+# Special Dimensions 3D
 
-This extension creates solid 3D dimension geometry and text that can be
-exported with the model to GLB.
+Special Dimensions 3D is an IngeTrazo plugin for perimeter, arc, radius,
+diameter, and angle dimensions drawn as solid 3D geometry. Lines, arrows,
+symbols, frames, and text all have real width and height, so the annotation
+remains visible and exportable in 3D environments and viewers, including
+GLB workflows.
 
-Explore your projects with confidence: measurements are calculated from the
-guides' geometric definitions, while perimeter, arc, and angle analysis helps
-reveal relationships and communicate design decisions clearly.
+The panel is pinned in the IngeTrazo plugin windows and is the only
+configuration field for creating a dimension: no second configuration
+dialog opens. Its controls are arranged in three columns, so the panel
+stays short. Dialogs remain only for creating, editing, and moving guides.
 
 <img width="640" height="530" alt="Special Dim" src="https://github.com/user-attachments/assets/31e34074-54f1-43bb-af4f-49793e1c8920" />
 
+## Guides: continue curves and guides
 
-## Requirements
+Dimensions are measured from persistent guide lines and guide arcs stored
+in the file. Segmented arcs are recognized as continuous arcs, so a curve
+drawn as many short edges becomes one guide arc.
 
-- No other extension is required. Guide lines and arcs are managed and stored
-  by Special 3D Dimensions in the current document.
+- **Convert line** turns selected edges or faces into guides, including
+  segmented arcs.
+- **Edit**, **Rename**, **Move guide**, **Duplicate**, **Delete**, and
+  **Delete all** manage the guides in the list.
+- **Arc + Line** and **Arc - Line** extend or shorten a guide arc by a
+  guide line.
+- **Show guide lines to select** shows or hides the guide overlay in the
+  viewport.
+- Guides belong to the specific file and follow the active document;
+  switching tabs does not mix guides between open files.
 
-## Features
+### Closing a perimeter
 
-- Measure a perimeter made from connected straight guide lines and continuous
-  arcs. Full-circle guides are accepted as closed loops.
-- Choose whether perimeter dimensions include hole boundaries. When holes are
-  excluded, only outer loops and nested islands are measured.
-- Convert selected model edges/faces with **Extensions > Convert Selected
-  Edges/Faces to Guides**. Curved boundary
-  runs made from segmented edges are recognized as guide arcs.
-- Convert selected edges/faces to guides, then edit, move, duplicate, and
-  delete guide lines and arcs in the **Special Dimension Guides** panel.
-  Select one guide and use **Rename** to change its panel label without
-  changing its geometry.
-- Refine partial-arc boundaries with **Arc + Line** to absorb a connected
-  guide line into the arc, or **Arc - Line** to trim the arc and retain the
-  line as a straight edge. Both operations project the selected boundary point
-  onto the original circle, preserving the arc's center and radius even when
-  the segment endpoint is off-circle. These operations edit guide data only;
-  they do not delete edges from the original model geometry.
-- Show or hide guide overlays with **Show guides in viewport**. This only
-  toggles the guides; the model and its normal 3D display are unchanged.
-- Selecting guides in the panel preselects the matching guides in the
-  dimension-creation dialog.
-- Measure arc length and arc sweep.
-- Measure arc and full-circle radii, with the center marked in the generated
-  dimension geometry.
-- Measure the diameter of a full-circle guide, with the center marked.
-- Measure the angle between two intersecting guide lines.
-- Display angles as decimal degrees or degrees-minutes-seconds.
-- Customize the text prefix for each measurement type; defaults such as
-  `Perimeter: ` are editable and retain the spaces typed after them.
-- Move a generated measurement label in the viewport with
-  **Extensions > Move Special Dimension Text**.
-- Choose whether a newly created dimension is selected, showing or hiding its
-  orange selection frame without changing the dimension itself.
-- Choose a dimension view, text font, text height, extrusion, offset, decimal
-  precision, and color.
-- Refresh generated dimensions with **Extensions > Update Special 3D
-  Dimensions** after changing their source guides. Creation and updates can be
-  undone with `Ctrl+Z`.
+Guide endpoints closer than the **Close tolerance** (0.005 by default)
+count as one joint, so a perimeter closes even when its endpoints miss
+each other by a small gap, without changing the stored guides.
 
-## Usage
+**Regen / close guides** makes the closure permanent: it snaps near
+endpoints of the selected guides together, or of all guides when none is
+selected. A line endpoint meeting an arc moves exactly onto the arc, whose
+center and radius do not change; line-only joints meet at their centroid,
+and arc joints rotate their endpoints keeping center and radius. The
+status line reports how many joints closed and the largest gap found. A
+gap larger than the tolerance is never invented away: if a perimeter still
+does not close, the message reports the nearest open gap so the tolerance
+can be raised or the missing guide added.
 
-1. To create guides from the model, use IngeTrazo's edge/face selection mode
-   and drag a selection area, then choose **Extensions > Convert Selected
-   Edges/Faces to Guides**. Segmented circular runs are converted to guide
-   arcs; the remaining boundary edges become guide lines.
-2. Manage converted guide lines and arcs in the **Special Dimension Guides**
-   panel using **Edit**, **Move**, **Duplicate**, and **Delete**. To refine an
-   arc, select exactly one arc and one line. Use **Rename** in the fixed panel
-   to change a selected guide's name without altering its geometry. Use
-   **Arc + Line** when the line
-   meets an arc endpoint and continues beyond it; this extends the arc along
-   its existing circle to the projected boundary point and removes the guide
-   line. Use **Arc - Line** when the line joins an arc endpoint to a point
-   inside the arc; this trims the arc along the same circle and retains the
-   guide line, snapping its endpoint to the arc. The selected points must lie
-   in the arc's plane.
-3. Choose **Extensions > Create Special 3D Dimension…** and select the
-   measurement type.
-4. Guides selected in the panel are preselected in the creation dialog. For a
-   perimeter, adjust the checked guide lines/arcs as needed and choose whether
-   to include hole perimeters. For other measurements, choose the applicable
-   arc, circle, or two guide lines. Circle diameter is measured across the
-   selected full-circle guide.
-5. Choose the angle format where applicable, then set the text and view
-   options. Edit **Text prefix** to use a localized abbreviation or wording.
-   Toggle **Show orange frame for created dimension** to control its selection
-   outline. Export the model to GLB using IngeTrazo's normal export command.
-6. To reposition a created label, choose **Extensions > Move Special Dimension
-   Text**, then drag the text in the viewport. Older dimensions may need
-   **Extensions > Update Special 3D Dimensions** first.
+## Dimension types
 
-Perimeter guide endpoints must connect within a small geometric tolerance, and
-every perimeter loop must be closed. Angle guide lines must intersect in 3D.
-Guide-circle and guide-arc dimensions use the mathematical guide definitions,
-not the faceted geometry displayed in the viewport.
+- **Perimeter** of closed guide loops, optionally including hole
+  perimeters.
+- **Arc length** of a guide arc.
+- **Arc radius** and **Circle radius**, with a center mark and an arrow on
+  the arc.
+- **Circle diameter**, with arrows at both ends.
+- **Angle between guide lines**, from two guide lines.
+- **Arc sweep angle**, with arrows tangent to the arc ends.
 
-Select one or more guides in the panel and use **Move** or **Delete** to edit
-them. Uncheck **Show guides in viewport** to hide the guide overlays without
-hiding the model or generated dimensions.
+Angles can be shown in decimal degrees or in degrees-minutes-seconds.
+Decimal places are configurable, and the system unit can be shown or
+omitted in the result. Control labels carry no unit, because the unit
+depends on the user's system configuration; values are converted with the
+IngeTrazo unit settings.
+
+## Leader patterns
+
+The start and end patterns of the leader line are chosen independently:
+
+- None
+- Rectangle
+- Rounded rectangle
+- Ellipse
+- Open arrow
+- Closed arrow
+- Open dot
+- Closed dot
+- Bracket
+- Brace
+- Parenthesis
+- Bar
+
+Frames and embrace patterns are sized from the measured text, including
+multiline text blocks, so the text fits inside its frame or between its
+embrace symbols. The text margin, frame line width, and symbol scale are
+configurable. The brace is drawn as a smooth sampled curve.
+
+Bracket, brace, parenthesis, and bar can embrace the text as a start and
+end pair (**Start and end (pair)**), or show the start symbol only
+(**Start only**), before the text, with no closing symbol after it.
+
+The frame background can be filled with a chosen color; choosing a frame
+fill color turns the fill on. The fill is clipped by the pattern shape:
+its edge follows the brace or parenthesis curve, the bracket spine, or
+the bar, and it reaches the extremes of the symbol, so no part of the
+pattern is left outside the filled field. In a rectangle, rounded
+rectangle, or ellipse, the fill reaches the inner extremes of the frame.
+The frame fill clearance sets the minimum gap kept between the text and
+the edge of the fill, as a multiple of the text height; a larger clearance
+grows the pattern with it, so the fill never escapes the shape that clips
+it.
+
+**Underline text box** draws a solid underline under the full width of the
+text box, frame, or embrace pattern, including Start only.
+
+The full opening angle of open and closed arrows is configurable. It starts
+at 18.2 degrees and changes the arrow base width while keeping the arrow
+length. The start arrow and the end arrow can independently be kept normal
+to the reference plane or follow the real leader segment in space.
+
+A closed perimeter has no measured end, so its end arrow sits at the text
+end of the leader. **End arrow distance from text** sets how far its tip
+stays from the text box; at zero it touches the box. In the other dimension
+types the end symbol stays at the measured end.
+
+## Leader shapes
+
+- **Straight** draws the leader as a straight solid line.
+- **Sectionable lines** divides the leader into separate solid sections
+  with configurable section length and gap, measured along the leader path.
+- **Tangential curve** draws a curve tangent at the origin and at the
+  text. Curve bulge and curve segments control its offset and sampling.
+- **Hidden (arrows only)** hides the leader line and keeps only the end
+  symbols and text.
+
+Line width and line height of the solid annotation lines are independent
+controls.
+
+## Text and placement
+
+- Multiline text prefix and an optional multiline note below the measure.
+- CAD-style text justification: the nine attachment points TL, TC, TR,
+  ML, MC, MR, BL, BC, and BR, plus full justification.
+- Configurable text height, text extrusion, and font. An empty or system
+  default font is replaced by a usable font instead of failing to create
+  3D text.
+- Offset places the dimension outside the object with positive values and
+  inside it with negative values, measured from the center of the object,
+  arc, circle, or perimeter. The view can be a standard plane or the
+  current camera plane.
+- Annotation color can be a custom color or the layer color, and the
+  generated dimension can be placed on a chosen layer.
+
+## Moving and updating
+
+- **Create dimension** sits above the Move group in the panel.
+- The text can be dragged directly in the viewport, or moved precisely
+  with **Text only** and Move X, Y, and Z; **Reset text position** returns
+  it. The displacement is stored with the dimension and survives updating,
+  saving, and reopening the file.
+- **Load selected** loads a generated dimension's settings into the panel.
+- **Update selected / all** with a selection applies all current panel
+  settings to the selected dimension without losing its mode, guides,
+  prefix, note, or text displacement. With no selection, each dimension
+  rebuilds with its own stored settings. A dimension whose guide was
+  deleted is reported as an orphan in the status line and does not block
+  updating the others.
+
+## Dimension styles
+
+A dimension style stores the panel preferences, including its XY, XZ, or YZ
+style plane and the close tolerance. Styles are saved in the specific
+IngeTrazo file, never in the program: the panel follows the active
+document, and a style saved in one file does not appear in another file.
+Save the file to keep its styles with it. The dimension mode, guides,
+prefix, note, and text displacement stay outside the style, so applying a
+style never erases the chosen measurement.
+
+Styles can be saved, applied, and deleted in the panel, with Save before
+Apply. The Default style cannot be overwritten or deleted. A style can
+also be exported to a JSON file and imported into another file; importing
+writes the style only into the current file.
 
 ## Installation
 
-Copy `special_dimensions_3d.py` into the folder opened by **Extensions > Open
-plugins folder**, then restart IngeTrazo. No separate continuous-guide plugin
-or integration API is needed.
+Copy `special_dimensions_3d.py` into one of the IngeTrazo plugin folders:
+
+- `C:\Program Files\IngeTrazo\_internal\plugins`
+- `C:\Users\User\AppData\Roaming\ingetrazo\plugins`
+
+Restart IngeTrazo. The Special Dimensions panel appears in the plugin
+windows. Keep only one copy of the plugin installed: if an older copy
+exists in the other plugin folder, remove it so two versions do not compete
+for the panel.
+
+## Usage
+
+1. Select the edges of a curve, arc, or contour and choose **Convert line**
+   to create guides, or add guides directly in the panel.
+2. Choose the dimension type and its guides, then configure patterns,
+   leader shape, text, and settings in the panel.
+3. Choose **Create dimension**.
+4. To change a generated dimension, select it, load it with **Load
+   selected**, adjust the settings, and use **Update selected / all**; drag
+   its text or move it numerically from the Move group.
+5. If a perimeter does not close, raise **Close tolerance** or select its
+   guides and choose **Regen / close guides**, then update the dimension.
+
+## License
+
+GPL-3.0-or-later. See the SPDX identifier at the top of
+`special_dimensions_3d.py`.
+
