@@ -128,7 +128,8 @@ _STYLE_KEYS = (
     "layer", "show_lines", "show_frame", "show_unit", "line_width",
     "line_height", "leader_shape", "section_length", "section_gap",
     "curve_bulge", "curve_segments", "start_pattern", "end_pattern",
-    "embrace_mode", "arrow_angle", "symbol_scale", "text_margin",
+    "embrace_mode", "arrow_angle", "arrow_length_ratio",
+    "symbol_scale", "text_margin",
     "frame_line_width", "frame_fill", "frame_fill_color",
     "frame_fill_clearance", "start_arrow_normal_plane",
     "end_arrow_normal_plane", "end_arrow_text_distance",
@@ -222,7 +223,8 @@ def _default_options():
         "section_length": 0.30, "section_gap": 0.15, "curve_bulge": 0.18,
         "curve_segments": 24, "start_pattern": "closed_arrow",
         "end_pattern": "closed_arrow", "embrace_mode": "pair",
-        "arrow_angle": 18.2, "symbol_scale": 1.0, "text_margin": 0.60,
+        "arrow_angle": 18.2, "arrow_length_ratio": 2.5,
+        "symbol_scale": 1.0, "text_margin": 0.60,
         "frame_line_width": 0.0025, "frame_fill": False,
         "frame_fill_color": [1.0, 1.0, 1.0], "frame_fill_clearance": 0.30,
         "start_arrow_normal_plane": False, "end_arrow_normal_plane": True,
@@ -307,6 +309,7 @@ def _clean_options(raw, legacy=False):
             ("section_gap", 0.15, 0.0, 100.0),
             ("curve_bulge", 0.18, -2.0, 2.0),
             ("arrow_angle", 18.2, 1.0, 90.0),
+            ("arrow_length_ratio", 2.5, 0.10, 20.0),
             ("symbol_scale", 1.0, 0.01, 100.0),
             ("text_margin", 0.60, 0.0, 100.0),
             ("frame_line_width", 0.0025, 0.0001, 10.0),
@@ -1312,9 +1315,22 @@ def _add_leader_line(mesh, start, end, options, color, width, depth,
         return []
     points = _leader_draw_points(start, end, options, normal, up)
     if shape == "sectionable_lines":
-        for seg_start, seg_end in _sectionable_segments(
-                points, options.get("section_length", 0.30),
-                options.get("section_gap", 0.15)):
+        segments = _sectionable_segments(
+            points, options.get("section_length", 0.30),
+            options.get("section_gap", 0.15))
+        # The continuation must terminate at the leader target
+        # (the underline when present), even if the section/gap
+        # rhythm would otherwise leave its last gap at the end.
+        total = (end - start).length()
+        if total > 1e-12 and (
+                not segments
+                or (segments[-1][1] - end).length() > 1e-9):
+            direction = (end - start) / total
+            final_length = min(
+                max(0.001, float(options.get("section_length", 0.30))),
+                total)
+            segments.append((end - direction * final_length, end))
+        for seg_start, seg_end in segments:
             _add_beam(mesh, seg_start, seg_end, width, color, depth,
                       up, normal)
     else:
@@ -1410,7 +1426,8 @@ def _add_pattern(mesh, tip, inward, side_hint, normal, pattern, text_height,
     axis, side, symbol_normal = _arrow_frame(
         inward, side_hint, normal, normal_to_plane)
     if pattern in {"open_arrow", "closed_arrow"}:
-        length = 2.5 * text_height * scale
+        length = (max(0.10, float(options.get(
+            "arrow_length_ratio", 2.5))) * text_height * scale)
         base_width = 2.0 * length * math.tan(
             math.radians(options.get("arrow_angle", 18.2) * 0.5))
         base_center = tip + axis * length
@@ -1577,6 +1594,67 @@ def _add_text_box_underline(mesh, center, reading, side, normal, pattern,
     return start, end
 
 
+def _underline_segment(center, reading, side, pattern, layout,
+                       text_width, block_height, options, text_height):
+    """Underline centre-line segment, or None when it is off."""
+    if not options.get("underline_text_box"):
+        return None
+    left, right, bottom, _top = _text_box_bounds(
+        pattern, layout, text_width, block_height,
+        {**options, "underline_text_box": False}, text_height)
+    gap, thickness = _underline_metrics(options, text_height)
+    underline_y = bottom - gap - thickness * 0.5
+    return (center + reading * left + side * underline_y,
+            center + reading * right + side * underline_y)
+
+
+def _leader_text_target(anchor, center, reading, side, bounds,
+                        underline_segment):
+    """Where the leader continuation terminates at the text.
+
+    With an underline, that is a point on the underline itself:
+    the anchor-to-text line is intersected with the underline
+    segment (clamped to its ends when the line would miss it),
+    so the line never continues past the underline into the
+    text. Without an underline it stops at the text-box entry.
+    """
+    if underline_segment is not None:
+        start, end = underline_segment
+        segment = end - start
+        segment_length = segment.length()
+        if segment_length <= 1e-12:
+            return QVector3D(start)
+        direction = _unit(center - anchor)
+        # Solve anchor + t*direction = start + u*segment in the
+        # reading/side plane; clamp u so the target always lies
+        # on the drawn underline segment.
+        def coords(point):
+            relative = point - anchor
+            return (QVector3D.dotProduct(relative, reading),
+                    QVector3D.dotProduct(relative, side))
+        sx, sy = coords(start)
+        ex, ey = coords(end)
+        dx = QVector3D.dotProduct(direction, reading)
+        dy = QVector3D.dotProduct(direction, side)
+        vx, vy = ex - sx, ey - sy
+        determinant = dx * (-vy) - dy * (-vx)
+        if abs(determinant) > 1e-12:
+            # t*d - u*v = s  (Cramer)
+            u = (dx * sy - dy * sx) / determinant
+        else:
+            # Parallel: use the underline point nearest the anchor
+            # projection, still on the segment.
+            relative = anchor - start
+            u = QVector3D.dotProduct(relative, segment) / (
+                segment_length * segment_length)
+        u = min(1.0, max(0.0, u))
+        return start + segment * u
+    direction = _unit(center - anchor)
+    entry = _leader_text_box_entry(
+        anchor, direction, center, reading, side, bounds)
+    return entry if entry is not None else QVector3D(center)
+
+
 def _leader_text_box_entry(line_point, direction, center, reading, side,
                            bounds):
     """Point where the leader line first reaches the text box.
@@ -1678,18 +1756,25 @@ def _justification_parts(value):
             {"left": -1, "center": 0, "right": 1}[horizontal_name])
 
 
+def _text_block_actual_center(center, right, up, block_width,
+                              block_height, justification):
+    vertical, horizontal = _justification_parts(justification)
+    return center \
+        + right * (-(horizontal + 1) * block_width * 0.5) \
+        - up * (vertical * block_height * 0.5)
+
+
 def _add_text_block(mesh, measured, center, right, up, normal, height,
                     extrusion, font_family, color, justification):
     """Multiline block; returns (width, block_height, actual_center)."""
     block_width = max((width for _l, _m, width in measured), default=0.0)
     line_step = height * 1.25
     block_height = line_step * max(1, len(measured)) - height * 0.25
-    vertical, horizontal = _justification_parts(justification)
+    _vertical, horizontal = _justification_parts(justification)
     # Anchor keeps the chosen attachment point fixed; the
     # historical middle-left drawing is the unshifted centre.
-    actual_center = center \
-        + right * (-(horizontal + 1) * block_width * 0.5) \
-        - up * (vertical * block_height * 0.5)
+    actual_center = _text_block_actual_center(
+        center, right, up, block_width, block_height, justification)
     top_y = block_height * 0.5 - height * 0.5
     for index, (line, text_mesh, width) in enumerate(measured):
         if text_mesh is None:
@@ -2654,16 +2739,25 @@ class _GuidePanel(QWidget):
             "End arrow normal to the reference plane.")
         pat_grid.addWidget(self.end_arrow_normal, 3, 1)
         self.arrow_angle = spin(18.2, 1.0, 90.0, 1, 0.1)
-        field(pat_grid, 3, 2, "Arrow opening angle", self.arrow_angle)
+        field(pat_grid, 3, 2, "Arrow opening angle", self.arrow_angle,
+              "Total angle between the arrow sides. Base width = "
+              "2 x arrow length x tan(angle / 2).")
         self.end_arrow_text_distance = spin(0.0, 0.0, 100.0, 4, 0.01)
         field(pat_grid, 4, 0, "End arrow distance from text",
               self.end_arrow_text_distance,
               "Perimeter end arrow: distance from the text box "
-              "to the arrow tip. Zero reaches the text box.")
+              "to the arrow tip. Zero reaches the text box; with "
+              "an underline, zero reaches the underline and the "
+              "leader continuation always ends on the underline.")
         self.underline_text_box = check(
             "Underline text box", False,
             "Draw a solid underline spanning the full text box.")
         pat_grid.addWidget(self.underline_text_box, 4, 1)
+        self.arrow_length_ratio = spin(2.5, 0.10, 20.0, 2, 0.05)
+        field(pat_grid, 4, 2, "Arrow length (x height)",
+              self.arrow_length_ratio,
+              "Arrow length = this value x Text height x Symbol "
+              "scale. Base width follows Arrow opening angle.")
 
         # Create sits above Move, not inside it.
         self.create_button = QPushButton("Create dimension", content)
@@ -2701,7 +2795,10 @@ class _GuidePanel(QWidget):
         field(set_grid, 0, 1, "Offset", self.offset,
               "Positive outside the object, negative inside.")
         self.arrow_scale = spin(1.0, 0.01, 100.0, 2, 0.05)
-        field(set_grid, 0, 2, "Symbol scale", self.arrow_scale)
+        field(set_grid, 0, 2, "Symbol scale", self.arrow_scale,
+              "Multiplies every terminal pattern: arrow length "
+              "and base, dot diameter (0.60 x Text height at "
+              "scale 1) and frame/embrace size.")
         self.extrusion = spin(0.01, 0.0, 10.0)
         field(set_grid, 1, 0, "Text extrusion", self.extrusion)
         self.text_margin = spin(0.60, 0.0, 100.0, 2, 0.05)
@@ -3045,6 +3142,7 @@ class _GuidePanel(QWidget):
             "end_pattern": self.end_pattern.currentData(),
             "embrace_mode": self.embrace_mode.currentData(),
             "arrow_angle": self.arrow_angle.value(),
+            "arrow_length_ratio": self.arrow_length_ratio.value(),
             "symbol_scale": self.arrow_scale.value(),
             "text_margin": self.text_margin.value(),
             "frame_line_width": self.frame_line_width.value() * factor,
@@ -3100,6 +3198,7 @@ class _GuidePanel(QWidget):
         set_combo(self.end_pattern, opts["end_pattern"])
         set_combo(self.embrace_mode, opts["embrace_mode"])
         self.arrow_angle.setValue(opts["arrow_angle"])
+        self.arrow_length_ratio.setValue(opts["arrow_length_ratio"])
         self.arrow_scale.setValue(opts["symbol_scale"])
         self.text_margin.setValue(opts["text_margin"])
         self.frame_line_width.setValue(
@@ -3783,6 +3882,7 @@ def _make_group(state: dict, options: dict, camera) -> Group:
     source_uids = []
     points_for_label = []
     perimeter_anchor = None
+    dimension_anchor = None
     object_center = None
     # Terminal symbol anchors: (tip, inward direction).
     start_terminal = None
@@ -3845,6 +3945,11 @@ def _make_group(state: dict, options: dict, camera) -> Group:
             start_terminal = (arc_start, tangent_at(float(arc["a0"])))
             end_terminal = (arc_end, -tangent_at(
                 float(arc["a0"]) + float(arc["sweep"])))
+            # The communication line to the text starts on the
+            # arc itself, at its midpoint -- never at the chord
+            # centroid inside the arc.
+            dimension_anchor = middle
+            points_for_label = [middle]
         elif mode == MODE_ARC_RADIUS:
             add_polyline(arc_points)
             add_beam(center, middle)
@@ -3916,8 +4021,9 @@ def _make_group(state: dict, options: dict, camera) -> Group:
     if object_center is None:
         object_center = sum(points_for_label, QVector3D()) / len(
             points_for_label)
-    anchor = perimeter_anchor if perimeter_anchor is not None else sum(
-        points_for_label, QVector3D()) / len(points_for_label)
+    anchor = perimeter_anchor if perimeter_anchor is not None else (
+        dimension_anchor if dimension_anchor is not None else sum(
+            points_for_label, QVector3D()) / len(points_for_label))
     # Offset sign from the object: positive outside, negative
     # inside, measured from the object centre in the plane.
     outward = anchor - object_center
@@ -3935,21 +4041,32 @@ def _make_group(state: dict, options: dict, camera) -> Group:
     measured, text_width, block_height = _measure_text_block(
         lines, height, extrusion, options["font"])
 
-    # Leader from measured anchor to text, in the chosen shape.
-    leader_points = []
-    if show_lines:
-        leader_points = _add_leader_line(
-            mesh, anchor, label_center, options, color, line_width,
-            line_height, right, up, normal)
-
-    # Text block first, so a perimeter end symbol can sit at
-    # the real text end of the leader.
     end_pattern = options["end_pattern"]
     text_pattern = end_pattern if end_pattern in (
         FRAME_PATTERNS | EMBRACE_PATTERNS) else "none"
     layout = _symbol_layout(
         text_pattern, text_width, block_height, options["text_margin"],
         options["symbol_scale"], options["frame_fill_clearance"])
+    actual_center = _text_block_actual_center(
+        label_center, right, up, text_width, block_height,
+        options["text_justification"])
+    bounds = _text_box_bounds(
+        text_pattern, layout, text_width, block_height, options, height)
+    underline_segment = _underline_segment(
+        actual_center, right, up, text_pattern, layout, text_width,
+        block_height, options, height)
+    # Leader from the measured anchor to the text. Its
+    # continuation terminates on the underline when there is
+    # one, otherwise at the text-box entry -- never at the
+    # text centre behind the glyphs.
+    leader_target = _leader_text_target(
+        anchor, actual_center, right, up, bounds, underline_segment)
+    leader_points = []
+    if show_lines:
+        leader_points = _add_leader_line(
+            mesh, anchor, leader_target, options, color, line_width,
+            line_height, right, up, normal)
+
     _width, _bh, actual_center = _add_text_block(
         mesh, measured, label_center, right, up, normal, height,
         extrusion, options["font"], color, options["text_justification"])
@@ -3971,30 +4088,19 @@ def _make_group(state: dict, options: dict, camera) -> Group:
             start_direction = _unit(leader_points[1] - leader_points[0])
             end_direction = _unit(leader_points[-1] - leader_points[-2])
         else:
-            start_direction = _unit(label_center - anchor)
+            start_direction = _unit(leader_target - anchor)
             end_direction = start_direction
         if start_direction.length() <= 1e-9:
             start_direction = right
         if end_direction.length() <= 1e-9:
             end_direction = start_direction
         start_terminal = (anchor, start_direction)
-        # The tip reaches the real text-box boundary on the
-        # leader line, then backs off by the chosen distance.
-        # For a dot the distance is to its nearest edge.
-        bounds = _text_box_bounds(
-            text_pattern, layout, text_width, block_height, options,
-            height)
-        entry = _leader_text_box_entry(
-            label_center, end_direction, actual_center, right, up,
-            bounds)
-        if entry is None:
-            # Justification moved the box off the leader line:
-            # approach the box centre instead of missing it.
-            entry = _leader_text_box_entry(
-                actual_center, end_direction, actual_center, right,
-                up, bounds)
-        if entry is None:
-            entry = actual_center
+        # The tip reaches the underline itself when there is
+        # one (the leader continuation already ends there),
+        # otherwise the real text-box boundary on the leader
+        # line; then it backs off by the chosen distance. For
+        # a dot the distance is to its nearest edge.
+        entry = leader_target
         symbol_clearance = options["end_arrow_text_distance"]
         if end_pattern in {"open_dot", "closed_dot"}:
             symbol_clearance += 0.30 * height * options["symbol_scale"]
