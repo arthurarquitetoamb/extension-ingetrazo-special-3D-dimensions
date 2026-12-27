@@ -57,6 +57,18 @@ from tools.base import Tool, ToolContext
 
 KEY = "special_dimensions_3d"
 GUIDE_DATA_KEY = "special_guides"
+# Click reach, in screen pixels, for grabbing the start point
+# with Drag start point: three times the former 16 pixel reach,
+# so the start arrow is far easier to pick. Drag text keeps its
+# own separate reach (the text box expanded by 6 pixels).
+START_DRAG_HIT_PIXELS = 48.0
+# Move selected targets, in panel order: Text only first and
+# default, then Whole leader, then Start point only.
+MOVE_SELECTED_MODES = (
+    ("Text only", "text_only"),
+    ("Whole leader", "whole_leader"),
+    ("Start point only", "start_point_only"),
+)
 COLOR = (0.05, 0.38, 0.95)
 TAU = math.tau
 log = logging.getLogger("ingetrazo.plugins.special_dimensions_3d")
@@ -105,6 +117,23 @@ JUSTIFICATIONS = (
     ("Bottom right (BR)", "bottom_right"), ("Justify (full)", "justify"),
 )
 _JUSTIFICATION_VALUES = {value for _label, value in JUSTIFICATIONS}
+# Where the final (end) arrow terminates on the text box: the
+# eight perimeter anchors, no middle centre. The leader
+# continuation ends at the chosen anchor (on the underline
+# for the bottom anchors when an underline is drawn); a
+# perimeter end arrow backs off from that anchor by the end
+# arrow distance. Measured end arrows (radius, arc ends,
+# angle ends) stay at their measured extremity.
+END_ARROW_POSITIONS = (
+    ("Top left", "top_left"), ("Top center", "top_center"),
+    ("Top right", "top_right"), ("Middle left", "middle_left"),
+    ("Middle right", "middle_right"),
+    ("Bottom left", "bottom_left"),
+    ("Bottom center", "bottom_center"),
+    ("Bottom right", "bottom_right"),
+)
+_END_ARROW_POSITION_VALUES = {
+    value for _label, value in END_ARROW_POSITIONS}
 EMBRACE_MODES = (("Start and end (pair)", "pair"), ("Start only", "start_only"))
 LEADER_SHAPES = (
     ("Straight", "straight"), ("Sectionable lines", "sectionable_lines"),
@@ -126,8 +155,10 @@ _IGNORED_FONTS = {"", "default", "system default",
                   "the system default font", "ms shell dlg", "ms shell dlg 2"}
 DEFAULT_STYLE_NAME = "Default"
 STYLE_FILE_FORMAT = "special_dimensions_3d_style"
-# Style holds preferences only: never mode, guides, prefix, note or
-# text displacement, so applying one cannot erase a measurement.
+# Style holds preferences only: never mode, guides, prefix, note,
+# text displacement, the dragged start point or the whole-leader
+# displacement, so applying one cannot erase a measurement or
+# its placement.
 _STYLE_KEYS = (
     "include_holes", "angle_style", "decimals", "font", "height",
     "extrusion", "offset", "plane", "view", "color_mode", "color",
@@ -140,6 +171,7 @@ _STYLE_KEYS = (
     "frame_line_width", "frame_fill", "frame_fill_color",
     "frame_fill_clearance", "start_arrow_normal_plane",
     "end_arrow_normal_plane", "end_arrow_text_distance",
+    "end_arrow_position",
     "underline_text_box", "text_justification", "close_tolerance",
 )
 
@@ -223,6 +255,17 @@ def _default_options():
         "include_holes": True, "angle_style": "decimal", "decimals": 2,
         "font": SAFE_TEXT_FONTS[0], "height": 0.10, "extrusion": 0.01,
         "offset": 0.15, "text_offset": [0.0, 0.0, 0.0],
+        # Dragged start point placement (None = historical
+        # origin). Per-dimension like text_offset: never in
+        # Style, never reset by Update or Reset text position.
+        "start_point": None,
+        # Whole-leader displacement (Move selected = Whole
+        # leader): text, leader line and start point shift by
+        # this vector together. Per-dimension like text_offset:
+        # never in Style, never reset by Update, Load selected
+        # or Reset text position. Groups saved before this
+        # option load as zero, drawing exactly as before.
+        "leader_offset": [0.0, 0.0, 0.0],
         "plane": "xy", "view": "top", "color_mode": "custom",
         "color": list(COLOR), "layer": DEFAULT_LAYER, "show_lines": True,
         "show_leader_line": True,
@@ -236,7 +279,9 @@ def _default_options():
         "frame_line_width": 0.0025, "frame_fill": False,
         "frame_fill_color": [1.0, 1.0, 1.0], "frame_fill_clearance": 0.30,
         "start_arrow_normal_plane": False, "end_arrow_normal_plane": True,
-        "end_arrow_text_distance": 0.0, "underline_text_box": False,
+        "end_arrow_text_distance": 0.0,
+        "end_arrow_position": "middle_left",
+        "underline_text_box": False,
         "close_tolerance": 0.005,
         "text_justification": "middle_left",
     }
@@ -299,9 +344,11 @@ def _clean_options(raw, legacy=False):
     opts["height"] = _bounded(raw.get("height", 0.10), 0.10, 0.001, 10.0)
     opts["extrusion"] = _bounded(raw.get("extrusion", 0.01), 0.01, 0.0, 10.0)
     opts["offset"] = _bounded(raw.get("offset", 0.15), 0.15, -10.0, 10.0)
-    offset = raw.get("text_offset")
-    if isinstance(offset, (list, tuple)) and len(offset) == 3:
-        opts["text_offset"] = [_bounded(v, 0.0, -1e6, 1e6) for v in offset]
+    for key in ("text_offset", "leader_offset"):
+        offset = raw.get(key)
+        if isinstance(offset, (list, tuple)) and len(offset) == 3:
+            opts[key] = [_bounded(v, 0.0, -1e6, 1e6) for v in offset]
+    opts["start_point"] = _clean_start_point(raw.get("start_point"))
     opts["plane"] = _clean_plane(raw.get("plane"), raw.get("view"))
     view = str(raw.get("view") or "").strip().lower()
     opts["view"] = view if view in _VIEW_PLANES else _PLANE_VIEWS[opts["plane"]]
@@ -342,6 +389,14 @@ def _clean_options(raw, legacy=False):
         # "No leader lines" shape already meant leader off, so
         # the checkbox loads unchecked for them.
         opts["show_leader_line"] = opts["leader_shape"] != "hidden"
+    elif opts["show_leader_line"] and opts["leader_shape"] == "hidden":
+        # The explicit checkbox wins over the legacy shape:
+        # checking "Show leader line" on a dimension saved with
+        # "No leader lines" must bring the leader back (as a
+        # straight line), never leave a checked box that draws
+        # nothing. Choosing "No leader lines" in the panel
+        # unchecks the box, so that choice is preserved.
+        opts["leader_shape"] = "straight"
     opts["start_pattern"] = _choice(raw.get("start_pattern"),
                                     _PATTERN_VALUES, opts["start_pattern"])
     opts["end_pattern"] = _choice(raw.get("end_pattern"),
@@ -360,7 +415,60 @@ def _clean_options(raw, legacy=False):
     justification = aliases.get(justification, justification)
     opts["text_justification"] = justification \
         if justification in _JUSTIFICATION_VALUES else "middle_left"
+    position = str(raw.get("end_arrow_position") or "").strip().lower(
+    ).replace("-", "_").replace(" ", "_")
+    position = {"tl": "top_left", "tc": "top_center",
+                "tr": "top_right", "ml": "middle_left",
+                "mr": "middle_right", "bl": "bottom_left",
+                "bc": "bottom_center", "br": "bottom_right",
+                }.get(position, position)
+    # Groups and styles saved before this option (and any
+    # middle-centre value, which is not an anchor) load as
+    # middle left, the historical text-start side.
+    opts["end_arrow_position"] = position \
+        if position in _END_ARROW_POSITION_VALUES else "middle_left"
     return opts
+
+
+def _clean_start_point(raw):
+    """Dragged start point parameter, or None for the origin.
+
+    Stored per dimension in the group options (like the text
+    displacement), never in a Style. ``value`` is a fraction
+    along the reference arc, circle or perimeter loop, or, for
+    the angle between guides, the distance from the vertex
+    along the first guide; ``loop`` picks the perimeter loop.
+    Groups saved before this option have no key and load as
+    None, drawing exactly as before until dragged.
+    """
+    if not isinstance(raw, dict) or "value" not in raw:
+        return None
+    try:
+        value = float(raw["value"])
+        loop = int(raw.get("loop", 0))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return {"value": max(-1e6, min(1e6, value)),
+            "loop": max(0, min(100000, loop))}
+
+
+def _start_fraction(options, default):
+    """(fraction, dragged?) for arc, circle and perimeter modes."""
+    param = options.get("start_point")
+    if not isinstance(param, dict):
+        return default, False
+    return max(0.0, min(1.0, float(param["value"]))), True
+
+
+def _leader_offset(options):
+    """Whole-leader displacement vector, zero when absent."""
+    raw = options.get("leader_offset") if isinstance(
+        options, dict) else None
+    if isinstance(raw, (list, tuple)) and len(raw) == 3:
+        return QVector3D(*[_bounded(v, 0.0, -1e6, 1e6) for v in raw])
+    return QVector3D()
 
 
 def _style_preferences(raw):
@@ -1636,88 +1744,109 @@ def _underline_segment(center, reading, side, pattern, layout,
             center + reading * right + side * underline_y)
 
 
+def _end_arrow_anchor_point(position, center, reading, side, bounds,
+                            underline_segment=None):
+    """Chosen end-arrow anchor point on the text box.
+
+    ``bounds`` is (left, right, bottom, top) relative to the
+    text centre, without the underline extension, so frame
+    and embrace extremes are honoured. With an underline the
+    bottom anchors sit on the underline centre line itself
+    (its left end, centre or right end), never below it.
+    """
+    left, right, bottom, top = bounds
+    vertical, horizontal = _justification_parts(
+        position if position in _END_ARROW_POSITION_VALUES
+        else "middle_left")
+    x = (left if horizontal < 0 else
+         right if horizontal > 0 else (left + right) * 0.5)
+    y = top if vertical > 0 else bottom if vertical < 0 else \
+        (bottom + top) * 0.5
+    if underline_segment is not None and vertical < 0:
+        start, end = underline_segment
+        if horizontal < 0:
+            return QVector3D(start)
+        if horizontal > 0:
+            return QVector3D(end)
+        return (start + end) * 0.5
+    return center + reading * x + side * y
+
+
+def _segment_crossing(first_start, first_end, second_start, second_end,
+                      reading, side):
+    """Crossing point of two segments in the reading/side plane.
+
+    Returns None when they do not cross (parallel included);
+    touching at an endpoint of the second segment counts.
+    """
+    def coords(point):
+        return (QVector3D.dotProduct(point, reading),
+                QVector3D.dotProduct(point, side))
+
+    ax, ay = coords(first_start)
+    bx, by = coords(first_end)
+    cx, cy = coords(second_start)
+    dx, dy = coords(second_end)
+    vx, vy = bx - ax, by - ay
+    wx, wy = dx - cx, dy - cy
+    determinant = vx * (-wy) - vy * (-wx)
+    if abs(determinant) <= 1e-12:
+        return None
+    # a + t*v = c + u*w  (Cramer), t along the first segment.
+    t = ((cx - ax) * (-wy) - (cy - ay) * (-wx)) / determinant
+    u = (vx * (cy - ay) - vy * (cx - ax)) / determinant
+    if 0.0 < t < 1.0 and 0.0 <= u <= 1.0:
+        # The point on the second segment itself, so a leader
+        # terminating at an underline crossing ends on the
+        # underline solid, not beside it along its own line.
+        return second_start + (second_end - second_start) * u
+    return None
+
+
 def _leader_text_target(anchor, center, reading, side, bounds,
-                        underline_segment):
+                        underline_segment, position="middle_left"):
     """Where the leader continuation terminates at the text.
 
-    With an underline, that is a point on the underline itself:
-    the anchor-to-text line is intersected with the underline
-    segment (clamped to its ends when the line would miss it),
-    so the line never continues past the underline into the
-    text. Without an underline it stops at the text-box entry.
+    That is the chosen end-arrow anchor on the text box
+    (bottom anchors on the underline itself when one is
+    drawn). A leader that would cross the underline to reach
+    a top or middle anchor terminates at the crossing, so
+    the continuation never runs past the underline into the
+    text; approached from the other side it reaches the
+    anchor itself.
     """
+    target = _end_arrow_anchor_point(
+        position, center, reading, side, bounds, underline_segment)
     if underline_segment is not None:
-        start, end = underline_segment
-        segment = end - start
-        segment_length = segment.length()
-        if segment_length <= 1e-12:
-            return QVector3D(start)
-        direction = _unit(center - anchor)
-        # Solve anchor + t*direction = start + u*segment in the
-        # reading/side plane; clamp u so the target always lies
-        # on the drawn underline segment.
-        def coords(point):
-            relative = point - anchor
-            return (QVector3D.dotProduct(relative, reading),
-                    QVector3D.dotProduct(relative, side))
-        sx, sy = coords(start)
-        ex, ey = coords(end)
-        dx = QVector3D.dotProduct(direction, reading)
-        dy = QVector3D.dotProduct(direction, side)
-        vx, vy = ex - sx, ey - sy
-        determinant = dx * (-vy) - dy * (-vx)
-        if abs(determinant) > 1e-12:
-            # t*d - u*v = s  (Cramer)
-            u = (dx * sy - dy * sx) / determinant
-        else:
-            # Parallel: use the underline point nearest the anchor
-            # projection, still on the segment.
-            relative = anchor - start
-            u = QVector3D.dotProduct(relative, segment) / (
-                segment_length * segment_length)
-        u = min(1.0, max(0.0, u))
-        return start + segment * u
-    direction = _unit(center - anchor)
-    entry = _leader_text_box_entry(
-        anchor, direction, center, reading, side, bounds)
-    return entry if entry is not None else QVector3D(center)
+        crossing = _segment_crossing(
+            anchor, target, underline_segment[0], underline_segment[1],
+            reading, side)
+        if crossing is not None:
+            return crossing
+    return target
 
 
-def _leader_text_box_entry(line_point, direction, center, reading, side,
-                           bounds):
-    """Point where the leader line first reaches the text box.
+def _perimeter_dot_center(center, reading, side, bounds, block_height,
+                          text_height, options):
+    """Centre of an open/closed dot end pattern at the text.
 
-    The line is intersected with the actual rectangle. Using
-    the projected farthest corner instead would stop a diagonal
-    arrow short of the box, before the text.
+    A dot reads as the start of ordinary text, not as an
+    arrowhead: the text starts just to its right (the end
+    arrow distance is the exact gap from the dot edge to the
+    text box), and the middle of the first line is level
+    with the dot centre, so the dot strikes before half the
+    first-line letter height and the top-left of the block
+    never falls below the dot, however many lines follow or
+    however diagonal the leader approach is. This criterion
+    governs the dot in place of the end-arrow anchor, as the
+    same criterion governs it against text justification.
     """
-    direction = _unit(direction)
-    if direction.length() <= 1e-12:
-        return None
-    relative = line_point - center
-    origin = (QVector3D.dotProduct(relative, reading),
-              QVector3D.dotProduct(relative, side))
-    delta = (QVector3D.dotProduct(direction, reading),
-             QVector3D.dotProduct(direction, side))
-    if math.hypot(delta[0], delta[1]) <= 1e-12:
-        return None
-    left, right, bottom, top = bounds
-    entry = -math.inf
-    exit_ = math.inf
-    for start, step, low, high in (
-            (origin[0], delta[0], left, right),
-            (origin[1], delta[1], bottom, top)):
-        if abs(step) <= 1e-12:
-            if start < low or start > high:
-                return None
-            continue
-        first = (low - start) / step
-        second = (high - start) / step
-        entry = max(entry, min(first, second))
-        exit_ = min(exit_, max(first, second))
-        if entry > exit_:
-            return None
-    return line_point + direction * entry
+    left = bounds[0]
+    radius = 0.30 * text_height * options.get("symbol_scale", 1.0)
+    gap = options.get("end_arrow_text_distance", 0.0)
+    first_line_center = block_height * 0.5 - text_height * 0.5
+    return (center + reading * (left - radius - gap)
+            + side * first_line_center)
 
 
 def _build_text_mesh(text, height, extrusion, font_family):
@@ -2151,6 +2280,246 @@ def _angle_arc_points(
             * (1.0 - math.cos(angle * index / steps))
         points.append(vertex + _unit(current) * radius)
     return points, angle
+
+
+def _arc_fraction_for_point(arc, world, full_circle=False):
+    """Fraction along an arc nearest to a world point, or None.
+
+    The angle is read in the arc plane basis, so a pointer off
+    the plane still projects onto the arc. Partial arcs clamp
+    to the nearer end instead of wrapping past it; a full
+    circle wraps freely around the circumference.
+    """
+    relative = world - _vector(arc["center"])
+    x = QVector3D.dotProduct(relative, _unit(_vector(arc["u"])))
+    y = QVector3D.dotProduct(relative, _unit(_vector(arc["v"])))
+    if math.hypot(x, y) <= 1e-9:
+        return None
+    angle = math.atan2(y, x)
+    a0 = float(arc["a0"])
+    if full_circle:
+        return ((angle - a0) % TAU) / TAU
+    sweep = float(arc["sweep"])
+    if sweep >= 0:
+        travelled = (angle - a0) % TAU
+    else:
+        travelled = (a0 - angle) % TAU
+    span = abs(sweep)
+    if travelled <= span:
+        return travelled / span if span > 1e-12 else 0.0
+    # Past an end: clamp to whichever end is angularly nearer.
+    return 1.0 if travelled - span <= TAU - travelled else 0.0
+
+
+def _perimeter_point_at(loops, loop_index, fraction):
+    """Point and tangent at an arc-length fraction of a loop."""
+    loop = loops[max(0, min(len(loops) - 1, int(loop_index)))]
+    points = loop["points"]
+    segments = []
+    total = 0.0
+    for index, start in enumerate(points):
+        end = points[(index + 1) % len(points)]
+        length = (end - start).length()
+        segments.append((start, end, length))
+        total += length
+    if total <= 1e-12:
+        return points[0], QVector3D(1.0, 0.0, 0.0)
+    target = max(0.0, min(1.0, fraction)) * total
+    travelled = 0.0
+    for start, end, length in segments:
+        if length <= 1e-12:
+            continue
+        if travelled + length >= target:
+            ratio = (target - travelled) / length
+            return (start + (end - start) * ratio,
+                    _unit(end - start))
+        travelled += length
+    start, end, _length = segments[-1]
+    return end, _unit(end - start) if (end - start).length() > 1e-12 \
+        else QVector3D(1.0, 0.0, 0.0)
+
+
+def _nearest_perimeter_start(loops, world):
+    """Nearest point on any loop: (loop, fraction, point)."""
+    best = None
+    for loop_index, loop in enumerate(loops):
+        points = loop["points"]
+        lengths = []
+        total = 0.0
+        for index, start in enumerate(points):
+            length = (points[(index + 1) % len(points)]
+                      - start).length()
+            lengths.append(length)
+            total += length
+        if total <= 1e-12:
+            continue
+        travelled = 0.0
+        for index, start in enumerate(points):
+            end = points[(index + 1) % len(points)]
+            length = lengths[index]
+            if length > 1e-12:
+                direction = (end - start) / length
+                ratio = max(0.0, min(1.0, QVector3D.dotProduct(
+                    world - start, direction) / length))
+                point = start + (end - start) * ratio
+                distance = (world - point).length()
+                if best is None or distance < best[0]:
+                    fraction = (travelled + ratio * length) / total
+                    best = (distance, loop_index,
+                            min(1.0, fraction), point)
+            travelled += length
+    if best is None:
+        return None
+    _distance, loop_index, fraction, point = best
+    return loop_index, fraction, point
+
+
+def _line_angle_start_range(lines):
+    """Vertex, first direction and slide range on the first guide."""
+    vertex, first, second = _line_intersection(lines)
+    projections = [
+        QVector3D.dotProduct(_vector(lines[0][key]) - vertex, first)
+        for key in ("a", "b")]
+    # Never slide across the vertex onto the opposite ray,
+    # which belongs to the supplementary angle.
+    low = max(min(projections), 0.0)
+    high = max(projections)
+    return vertex, first, second, low, high
+
+
+def _start_drag_geometry_on_reference(state, options):
+    """Draggable start point of one dimension.
+
+    Returns the current point on the reference object, the
+    grab points (arrow tips a click may land near) and a
+    projector mapping a dragged world point to the stored
+    start point parameter, constrained to the reference
+    geometry of the mode. Raises ValueError when the guides
+    are gone, like building the dimension does.
+    """
+    mode = options["mode"]
+    arcs_by_uid = {arc["uid"]: arc for arc in state["arcs"]}
+    lines_by_uid = {line["uid"]: line for line in state["lines"]}
+    if mode == MODE_PERIMETER:
+        selected_lines = []
+        selected_arcs = []
+        for kind, uid in options["guide_refs"]:
+            if kind == "line" and uid in lines_by_uid:
+                selected_lines.append(lines_by_uid[uid])
+            elif kind == "arc" and uid in arcs_by_uid:
+                selected_arcs.append(arcs_by_uid[uid])
+        loops = _selected_perimeter_loops(
+            selected_lines, selected_arcs, options["include_holes"],
+            options.get("close_tolerance", 0.005))
+        param = options.get("start_point")
+        if isinstance(param, dict):
+            point, _tangent = _perimeter_point_at(
+                loops, param.get("loop", 0),
+                max(0.0, min(1.0, float(param["value"]))))
+        else:
+            points = loops[0]["points"]
+            point = (points[0] + points[1]) * 0.5
+
+        def project(world, loops=loops):
+            nearest = _nearest_perimeter_start(loops, world)
+            if nearest is None:
+                return None
+            loop_index, fraction, _point = nearest
+            return {"value": fraction, "loop": loop_index}
+
+        return {"point": point, "grab_points": [point],
+                "project": project}
+    if mode in {MODE_ARC_LENGTH, MODE_ARC_RADIUS, MODE_ARC_ANGLE}:
+        arc = arcs_by_uid.get(options.get("arc_uid"))
+        if arc is None:
+            raise ValueError("Select an available continuous arc.")
+        default = 0.5 if mode == MODE_ARC_RADIUS else 0.0
+        fraction, _dragged = _start_fraction(options, default)
+        point = _point_on_arc(
+            arc, float(arc["a0"]) + float(arc["sweep"]) * fraction)
+        grab = [point]
+        if mode == MODE_ARC_RADIUS:
+            # The start arrow itself sits at the centre; the
+            # point that slides is where the radius meets the
+            # arc, so either tip grabs the drag.
+            grab.append(_vector(arc["center"]))
+
+        def project(world, arc=arc):
+            fraction = _arc_fraction_for_point(arc, world)
+            if fraction is None:
+                return None
+            return {"value": fraction, "loop": 0}
+
+        return {"point": point, "grab_points": grab,
+                "project": project}
+    if mode in {MODE_CIRCLE_RADIUS, MODE_CIRCLE_DIAMETER}:
+        circle = arcs_by_uid.get(options.get("circle_uid"))
+        if circle is None or abs(abs(float(circle["sweep"])) - TAU) > 1e-6:
+            raise ValueError("Select a full-circle continuous guide.")
+        fraction, _dragged = _start_fraction(options, 0.0)
+        point = _point_on_arc(
+            circle, float(circle["a0"]) + TAU * fraction)
+        grab = [point]
+        if mode == MODE_CIRCLE_RADIUS:
+            grab.append(_vector(circle["center"]))
+
+        def project(world, circle=circle):
+            fraction = _arc_fraction_for_point(
+                circle, world, full_circle=True)
+            if fraction is None:
+                return None
+            return {"value": fraction, "loop": 0}
+
+        return {"point": point, "grab_points": grab,
+                "project": project}
+    if mode == MODE_LINE_ANGLE:
+        selected = [lines_by_uid.get(uid)
+                    for uid in options["line_uids"]]
+        if any(line is None for line in selected):
+            raise ValueError("Choose two available guide lines.")
+        vertex, first, _second, low, high = _line_angle_start_range(
+            selected)
+        radius = max(options["height"] * 3.0,
+                     abs(options["offset"]) * 0.4)
+        param = options.get("start_point")
+        distance = radius
+        if isinstance(param, dict):
+            distance = max(low, min(high, float(param["value"])))
+        point = vertex + first * distance
+
+        def project(world, vertex=vertex, first=first,
+                    low=low, high=high):
+            travelled = QVector3D.dotProduct(world - vertex, first)
+            return {"value": max(low, min(high, travelled)),
+                    "loop": 0}
+
+        return {"point": point, "grab_points": [point],
+                "project": project}
+    raise ValueError(f'Unknown special dimension "{mode}".')
+
+
+def _start_drag_geometry(state, options):
+    """Draggable start point as drawn, whole-leader shift included.
+
+    The reference geometry above gives the point on the measured
+    object; a whole-leader displacement moves the drawn start
+    point (and its grab points) by that vector, so the click
+    target follows the arrow on screen. The projector subtracts
+    the displacement again, so a dragged or numerically moved
+    start point is still stored as a parameter on the reference
+    object itself, exactly like a plain drag.
+    """
+    geometry = _start_drag_geometry_on_reference(state, options)
+    offset = _leader_offset(options)
+    if offset.length() <= 1e-12:
+        return geometry
+    project_on_reference = geometry["project"]
+    return {
+        "point": geometry["point"] + offset,
+        "grab_points": [point + offset
+                        for point in geometry["grab_points"]],
+        "project": lambda world: project_on_reference(world - offset),
+    }
 
 
 class _InsertGroupsCommand(Command):
@@ -2778,10 +3147,13 @@ class _GuidePanel(QWidget):
         self.end_arrow_text_distance = spin(0.0, 0.0, 100.0, 4, 0.01)
         field(pat_grid, 4, 0, "End arrow distance from text",
               self.end_arrow_text_distance,
-              "Perimeter end arrow: distance from the text box "
-              "to the arrow tip. Zero reaches the text box; with "
-              "an underline, zero reaches the underline and the "
-              "leader continuation always ends on the underline.")
+              "Perimeter end arrow: distance from the chosen "
+              "End arrow position anchor to the arrow tip, "
+              "along the leader approach. Zero reaches the "
+              "anchor; with an underline the bottom anchors "
+              "are on the underline itself. For an open or "
+              "closed dot it is the exact gap from the dot "
+              "edge to the text box.")
         self.underline_text_box = check(
             "Underline text box", False,
             "Draw a solid underline spanning the full text box.")
@@ -2797,11 +3169,21 @@ class _GuidePanel(QWidget):
         self.create_button.clicked.connect(self.create_dimension)
         layout.addWidget(self.create_button)
 
-        # Move text: Text only on top, numeric XYZ plus drag.
+        # Move: Text only on top (first and default), then
+        # Whole leader and Start point only; numeric XYZ plus
+        # drag below.
         _box, inner = group_box("Move")
         move_grid = grid(inner)
-        self.move_mode = combo((("Text only", "text_only"),), "text_only")
-        field(move_grid, 0, 0, "Move selected", self.move_mode)
+        self.move_mode = combo(MOVE_SELECTED_MODES, "text_only")
+        field(move_grid, 0, 0, "Move selected", self.move_mode,
+              "Text only moves only the text. Whole leader moves "
+              "the text, the leader line and the start point "
+              "together by Move X/Y/Z, keeping their relative "
+              "geometry and the measured value. Start point only "
+              "moves only the start point by Move X/Y/Z, "
+              "projected back onto its reference object like "
+              "Drag start point, so it stays on the measured "
+              "object.")
         self.move_x = spin(0.0, -100000.0, 100000.0, 5, 0.01)
         field(move_grid, 0, 1, "Move X", self.move_x)
         self.move_y = spin(0.0, -100000.0, 100000.0, 5, 0.01)
@@ -2812,6 +3194,8 @@ class _GuidePanel(QWidget):
                 ("Apply move", self.apply_move),
                 ("Reset text position", self.reset_text_position),
                 ("Drag text", lambda: activate_dimension_text_move(app)),
+                ("Drag start point",
+                 lambda: activate_dimension_start_drag(app)),
                 ("Load selected", self.load_selected),
                 ("Update selected / all", self.update_dimensions))):
             button = QPushButton(text, content)
@@ -2826,7 +3210,9 @@ class _GuidePanel(QWidget):
         field(set_grid, 0, 0, "Text height", self.height)
         self.offset = spin(0.15, -10.0, 10.0)
         field(set_grid, 0, 1, "Offset", self.offset,
-              "Positive outside the object, negative inside.")
+              "Positive outside the object, negative inside. "
+              "Moves within the reference plane only, with no "
+              "separate height out of that plane.")
         self.arrow_scale = spin(1.0, 0.01, 100.0, 2, 0.05)
         field(set_grid, 0, 2, "Symbol scale", self.arrow_scale,
               "Multiplies every terminal pattern: arrow length "
@@ -2875,14 +3261,42 @@ class _GuidePanel(QWidget):
             "measured object to the text. Unchecking removes "
             "just that line, keeping the dimension geometry "
             "(angle arc included), terminal arrows, text and "
-            "underline. Independent of Leader shape and of "
-            "Show lines.")
+            "underline. Works with every Leader shape; "
+            "checking it after 'No leader lines' restores a "
+            "straight leader. 'Show lines' off still hides "
+            "the geometry, arrows and leader together.")
         set_grid.addWidget(self.show_leader_line, 5, 0)
+        # Keep the two leader controls telling the same story:
+        # choosing "No leader lines" unchecks the box, and
+        # checking the box while that shape is chosen restores
+        # the straight shape instead of drawing nothing.
+        self.show_leader_line.toggled.connect(
+            self._show_leader_line_toggled)
+        self.leader_shape.currentIndexChanged.connect(
+            self._leader_shape_changed)
         self.frame_fill_clearance = spin(0.30, 0.0, 100.0, 2, 0.05)
         field(set_grid, 5, 1, "Frame fill clearance",
               self.frame_fill_clearance,
               "Minimum clearance from text, as a multiple of "
               "text height; fill reaches pattern extremes.")
+        self.end_arrow_position = combo(
+            END_ARROW_POSITIONS, "middle_left")
+        field(set_grid, 5, 2, "End arrow position",
+              self.end_arrow_position,
+              "Where the final arrow terminates on the text "
+              "box: top/middle/bottom, left/center/right (no "
+              "middle center). The leader continuation ends "
+              "at this anchor in every mode; with an underline "
+              "the bottom anchors are on the underline, and a "
+              "leader crossing the underline to a top or "
+              "middle anchor ends at the crossing. A perimeter "
+              "end arrow backs off from the anchor by End "
+              "arrow distance from text; measured end arrows "
+              "(radius, arc and angle ends) stay at the "
+              "measured extremity. An open or closed dot end "
+              "pattern in Perimeter follows the dot criterion "
+              "instead: text just right of the dot, first-line "
+              "middle level with the dot centre.")
         self._update_color_buttons()
 
         self.status = QLabel(content)
@@ -3057,6 +3471,16 @@ class _GuidePanel(QWidget):
             QMessageBox.warning(self, "Import style", str(exc))
 
     # -- panel state --
+    def _show_leader_line_toggled(self, checked):
+        if checked and self.leader_shape.currentData() == "hidden":
+            index = self.leader_shape.findData("straight")
+            if index >= 0:
+                self.leader_shape.setCurrentIndex(index)
+
+    def _leader_shape_changed(self, _index=0):
+        if self.leader_shape.currentData() == "hidden":
+            self.show_leader_line.setChecked(False)
+
     def _plane_changed(self, _index=0):
         if self.view.currentData() != "camera":
             view = _PLANE_VIEWS[self.plane.currentData()]
@@ -3202,12 +3626,19 @@ class _GuidePanel(QWidget):
             "end_arrow_text_distance":
                 self.end_arrow_text_distance.value() * factor,
             "underline_text_box": self.underline_text_box.isChecked(),
+            "end_arrow_position": self.end_arrow_position.currentData(),
             "text_justification": self.text_justification.currentData(),
             "close_tolerance": self.close_tolerance.value() * factor,
         })
 
     def _apply_preferences(self, prefs):
-        opts = _clean_options({**_default_options(), **dict(prefs or {})})
+        merged = {**_default_options(), **dict(prefs or {})}
+        if "show_leader_line" not in (prefs or {}):
+            # Do not let the default inject the checkbox value:
+            # legacy preferences with the "No leader lines"
+            # shape must load with the box unchecked.
+            merged.pop("show_leader_line", None)
+        opts = _clean_options(merged)
 
         def set_combo(widget, value):
             index = widget.findData(value)
@@ -3260,6 +3691,7 @@ class _GuidePanel(QWidget):
         self.end_arrow_text_distance.setValue(
             self._to_model(opts["end_arrow_text_distance"]))
         self.underline_text_box.setChecked(opts["underline_text_box"])
+        set_combo(self.end_arrow_position, opts["end_arrow_position"])
         set_combo(self.text_justification, opts["text_justification"])
         self.close_tolerance.setValue(self._to_model(opts["close_tolerance"]))
         self._update_color_buttons()
@@ -3325,14 +3757,19 @@ class _GuidePanel(QWidget):
         delta = QVector3D(self.move_x.value() * factor,
                           self.move_y.value() * factor,
                           self.move_z.value() * factor)
+        mode = self.move_mode.currentData() or "text_only"
+        moved_what = {"whole_leader": "whole leader",
+                      "start_point_only": "start point"}.get(
+                          mode, "text")
         try:
             for target in selected:
-                _move_dimension_text(self.app, self.app.viewport,
-                                     target, delta)
+                _move_dimension(self.app, self.app.viewport,
+                                target, delta, mode)
             self.status.setText(
-                f"Moved text of {len(selected)} dimension(s).")
+                f"Moved {moved_what} of {len(selected)} "
+                "dimension(s).")
         except Exception as exc:
-            QMessageBox.warning(self, "Move text", str(exc))
+            QMessageBox.warning(self, "Move selected", str(exc))
 
     def reset_text_position(self):
         selected = _selected_dimension_groups(self.app.viewport.scene)
@@ -3871,6 +4308,121 @@ class _MoveDimensionTextTool(Tool):
         self._last_screen = None
 
 
+def _dimension_start_hit(app, scene, viewport, x: float, y: float):
+    """Nearest start arrow tip within reach of the click.
+
+    Returns (group, parent, index, data, geometry) where the
+    geometry projects a dragged world point onto the reference
+    object of that dimension, or None on a miss. Orphan
+    dimensions whose guides are gone are skipped.
+    """
+    world_to_pixel = getattr(viewport, "_world_to_pixel", None)
+    if not callable(world_to_pixel):
+        return None
+    state = _guide_snapshot(app)
+    candidates = []
+    for group, parent, index in _walk_dimension_groups(scene):
+        data = (getattr(group, "ext", None) or {}).get(KEY)
+        if not isinstance(data, dict):
+            continue
+        try:
+            geometry = _start_drag_geometry(
+                state, _options_from_data(data))
+        except Exception:
+            continue
+        for grab in geometry["grab_points"]:
+            pixel = world_to_pixel(grab)
+            if pixel is None:
+                continue
+            distance = math.hypot(x - float(pixel[0]),
+                                  y - float(pixel[1]))
+            if distance <= START_DRAG_HIT_PIXELS:
+                candidates.append(
+                    (distance, group, parent, index, data, geometry))
+    if not candidates:
+        return None
+    _distance, group, parent, index, data, geometry = min(
+        candidates, key=lambda item: item[0])
+    return group, parent, index, data, geometry
+
+
+class _DragStartPointTool(Tool):
+    name = "Drag Special Dimension Start Point"
+    shortcut = None
+    description = ("Drag the start arrow of a generated dimension "
+                   "along its reference object.")
+    uses_snap = False
+
+    def __init__(self, app):
+        self.app = app
+        self._target = None
+        self._last_world = None
+        self._start_screen = None
+        self._last_screen = None
+
+    def on_activate(self, viewport) -> None:
+        self._forget()
+
+    def on_deactivate(self, viewport) -> None:
+        self._forget()
+
+    def on_click(self, ctx: ToolContext) -> None:
+        self._target = _dimension_start_hit(
+            self.app, ctx.viewport.scene, ctx.viewport,
+            ctx.screen.x(), ctx.screen.y())
+        if self._target is None:
+            self._forget()
+            ctx.viewport.flash_status(
+                "Click near the start arrow of a special dimension "
+                "to drag it along its reference object.", 3000)
+            return
+        self._last_world = QVector3D(ctx.world)
+        self._start_screen = (ctx.screen.x(), ctx.screen.y())
+        self._last_screen = self._start_screen
+        ctx.viewport.flash_status(
+            "Drag the start point along the reference object.", 3000)
+
+    def on_hover(self, ctx: ToolContext) -> None:
+        if self._target is None:
+            return
+        self._last_world = QVector3D(ctx.world)
+        self._last_screen = (ctx.screen.x(), ctx.screen.y())
+
+    def on_release(self, viewport) -> None:
+        target = self._target
+        last = self._last_world
+        start_screen = self._start_screen
+        last_screen = self._last_screen
+        self._forget()
+        if (
+            target is None
+            or last is None
+            or start_screen is None
+            or last_screen is None
+            or math.hypot(
+                last_screen[0] - start_screen[0],
+                last_screen[1] - start_screen[1],
+            ) < 2.0
+        ):
+            return
+        try:
+            _drag_dimension_start(self.app, viewport, target, last)
+        except Exception as exc:
+            log.exception("Could not drag special-dimension start point")
+            QMessageBox.critical(
+                None, "Drag Special Dimension Start Point", str(exc))
+
+    def on_cancel(self, viewport) -> None:
+        self._forget()
+        viewport.update()
+
+    def _forget(self) -> None:
+        self._target = None
+        self._last_world = None
+        self._start_screen = None
+        self._last_screen = None
+
+
 def _options_from_data(data):
     """Rebuild options from a stored group, legacy-safe."""
     data = data if isinstance(data, dict) else {}
@@ -3931,6 +4483,11 @@ def _make_group(state: dict, options: dict, camera) -> Group:
     points_for_label = []
     perimeter_anchor = None
     dimension_anchor = None
+    # The label keeps its historical anchor, so dragging the
+    # start point never moves the text; only the leader origin
+    # (and the start arrow) follows the dragged point.
+    label_anchor = None
+    leader_anchor = None
     object_center = None
     # Terminal symbol anchors: (tip, inward direction).
     start_terminal = None
@@ -3962,6 +4519,18 @@ def _make_group(state: dict, options: dict, camera) -> Group:
                     start_terminal = (perimeter_anchor, _unit(tangent))
             points_for_label.extend(loop["points"])
             source_uids.extend(loop["uids"])
+        param = options.get("start_point")
+        if isinstance(param, dict) and loops:
+            # Slide along the loop segments and sampled arcs:
+            # the start arrow and the leader origin move to the
+            # dragged point, the measured perimeter and the
+            # label anchor stay exactly as they were.
+            fraction, _dragged = _start_fraction(options, 0.0)
+            dragged_point, _tangent = _perimeter_point_at(
+                loops, param.get("loop", 0), fraction)
+            label_anchor = perimeter_anchor
+            perimeter_anchor = dragged_point
+            leader_anchor = dragged_point
         measurement = _format_length(value, options["decimals"],
                                      options["show_unit"])
     elif mode in {MODE_ARC_LENGTH, MODE_ARC_RADIUS, MODE_ARC_ANGLE}:
@@ -3985,36 +4554,59 @@ def _make_group(state: dict, options: dict, camera) -> Group:
             return _unit((-u * math.sin(angle) + v * math.cos(angle))
                          * sweep_sign)
 
+        # Dragged start point: a fraction along the sweep,
+        # clamped to its ends. Sliding it changes neither the
+        # measured value nor the label anchor; the end arrow
+        # stays at the measured end.
+        default_fraction = 0.5 if mode == MODE_ARC_RADIUS else 0.0
+        start_fraction, start_dragged = _start_fraction(
+            options, default_fraction)
+        start_angle = float(arc["a0"]) + float(
+            arc["sweep"]) * start_fraction
+        start_point = _point_on_arc(arc, start_angle)
         if mode == MODE_ARC_LENGTH:
             value = _arc_length(arc)
             add_polyline(arc_points)
             measurement = _format_length(value, options["decimals"],
                                          options["show_unit"])
-            start_terminal = (arc_start, tangent_at(float(arc["a0"])))
+            start_terminal = (start_point, tangent_at(start_angle))
             end_terminal = (arc_end, -tangent_at(
                 float(arc["a0"]) + float(arc["sweep"])))
             # The communication line to the text starts on the
             # arc itself, at its midpoint -- never at the chord
-            # centroid inside the arc.
+            # centroid inside the arc. Once the start point is
+            # dragged, the leader origin follows it along the
+            # arc instead; the label stays anchored as before.
             dimension_anchor = middle
+            label_anchor = middle
+            if start_dragged:
+                leader_anchor = start_point
             points_for_label = [middle]
         elif mode == MODE_ARC_RADIUS:
+            # The centre is fixed; the radius point slides
+            # along the arc and the beam, both arrows and the
+            # leader origin follow it.
             add_polyline(arc_points)
-            add_beam(center, middle)
+            add_beam(center, start_point)
             add_center_mark(center)
             measurement = _format_length(radius, options["decimals"],
                                          options["show_unit"])
             points_for_label = [middle]
-            start_terminal = (center, _unit(middle - center))
-            end_terminal = (middle, _unit(center - middle))
+            dimension_anchor = middle
+            label_anchor = middle
+            leader_anchor = start_point
+            start_terminal = (center, _unit(start_point - center))
+            end_terminal = (start_point, _unit(center - start_point))
         else:
             value = float(arc["sweep"])
             add_polyline(arc_points)
             measurement = _format_angle(value, options["angle_style"],
                                         options["decimals"])
-            start_terminal = (arc_start, tangent_at(float(arc["a0"])))
+            start_terminal = (start_point, tangent_at(start_angle))
             end_terminal = (arc_end, -tangent_at(
                 float(arc["a0"]) + float(arc["sweep"])))
+            if start_dragged:
+                leader_anchor = start_point
     elif mode in {MODE_CIRCLE_RADIUS, MODE_CIRCLE_DIAMETER}:
         circle = arcs_by_uid.get(options.get("circle_uid"))
         if circle is None or abs(abs(float(circle["sweep"])) - TAU) > 1e-6:
@@ -4022,20 +4614,29 @@ def _make_group(state: dict, options: dict, camera) -> Group:
         source_uids = [circle["uid"]]
         center = _vector(circle["center"])
         start = _point_on_arc(circle, float(circle["a0"]))
+        # Dragged start point: a fraction of the turn around
+        # the circumference, wrapping freely. The label stays
+        # anchored at the historical start; a diameter's
+        # opposite end follows through the centre.
+        start_fraction, _start_dragged = _start_fraction(options, 0.0)
+        start_angle = float(circle["a0"]) + TAU * start_fraction
+        start_point = _point_on_arc(circle, start_angle)
         circle_points = _arc_points(circle)[:-1]
         add_polyline(circle_points, closed=True)
         object_center = center
+        label_anchor = start
+        leader_anchor = start_point
         if mode == MODE_CIRCLE_RADIUS:
-            add_beam(center, start)
+            add_beam(center, start_point)
             measured_value = float(circle["radius"])
-            start_terminal = (center, _unit(start - center))
-            end_terminal = (start, _unit(center - start))
+            start_terminal = (center, _unit(start_point - center))
+            end_terminal = (start_point, _unit(center - start_point))
         else:
-            opposite = _point_on_arc(circle, float(circle["a0"]) + math.pi)
-            add_beam(start, opposite)
+            opposite = _point_on_arc(circle, start_angle + math.pi)
+            add_beam(start_point, opposite)
             measured_value = float(circle["radius"]) * 2.0
-            start_terminal = (start, _unit(opposite - start))
-            end_terminal = (opposite, _unit(start - opposite))
+            start_terminal = (start_point, _unit(opposite - start_point))
+            end_terminal = (opposite, _unit(start_point - opposite))
         add_center_mark(center)
         points_for_label = [start]
         measurement = _format_length(measured_value, options["decimals"],
@@ -4058,6 +4659,21 @@ def _make_group(state: dict, options: dict, camera) -> Group:
                               _unit(angle_points[1] - angle_points[0]))
             end_terminal = (angle_points[-1],
                             _unit(angle_points[-2] - angle_points[-1]))
+            param = options.get("start_point")
+            if isinstance(param, dict):
+                # Slide along the first guide, clamped to its
+                # segment on the measured side of the vertex.
+                # The angle arc and the end arrow stay as drawn;
+                # the start arrow keeps the arc tangent and the
+                # leader origin follows the dragged point.
+                _vertex, _first, _second, low, high = \
+                    _line_angle_start_range(selected)
+                distance = max(low, min(high, float(param["value"])))
+                start_point = vertex + first * distance
+                axis = _unit(QVector3D.crossProduct(first, second))
+                tangent = _unit(QVector3D.crossProduct(axis, first))
+                start_terminal = (start_point, tangent)
+                leader_anchor = start_point
         source_uids = [line["uid"] for line in selected]
         measurement = _format_angle(angle, options["angle_style"],
                                     options["decimals"])
@@ -4072,13 +4688,38 @@ def _make_group(state: dict, options: dict, camera) -> Group:
     anchor = perimeter_anchor if perimeter_anchor is not None else (
         dimension_anchor if dimension_anchor is not None else sum(
             points_for_label, QVector3D()) / len(points_for_label))
+    if label_anchor is None:
+        label_anchor = anchor
+    if leader_anchor is None:
+        leader_anchor = anchor
+    # Whole-leader displacement: the leader origin and the
+    # start symbol shift by the stored vector, and the label
+    # centre below shifts by the same vector, so text, leader
+    # line and start point keep their relative geometry and
+    # the measured value is unchanged. The measured outline
+    # and the end symbol at the measured extremity stay put
+    # (a perimeter end symbol follows the text, as before).
+    # The outward offset direction is still read from the
+    # undisplaced label anchor, so the shift is exact.
+    leader_offset = _leader_offset(options)
+    leader_anchor = leader_anchor + leader_offset
+    if start_terminal is not None:
+        start_terminal = (start_terminal[0] + leader_offset,
+                          start_terminal[1])
     # Offset sign from the object: positive outside, negative
     # inside, measured from the object centre in the plane.
-    outward = anchor - object_center
+    # The offset moves within the reference plane through the
+    # anchor only: no lift along the plane normal is added,
+    # so the text, the leader continuation and a perimeter
+    # end arrow or dot keep the anchor depth in that plane
+    # instead of floating at a separate height above it. An
+    # explicit text displacement (drag or Move X/Y/Z) is
+    # still honoured exactly as stored.
+    outward = label_anchor - object_center
     outward -= normal * QVector3D.dotProduct(outward, normal)
     outward = _unit(outward) if outward.length() > 1e-9 else up
-    label_center = (anchor + outward * offset
-                    + normal * max(extrusion, height * 0.15) + text_offset)
+    label_center = (label_anchor + outward * offset + text_offset
+                    + leader_offset)
 
     prefix = options["prefix"]
     first_line = (prefix + measurement) if prefix else measurement
@@ -4098,22 +4739,41 @@ def _make_group(state: dict, options: dict, camera) -> Group:
     actual_center = _text_block_actual_center(
         label_center, right, up, text_width, block_height,
         options["text_justification"])
+    # Anchor bounds exclude the underline extension: the
+    # bottom anchors are placed on the underline itself by
+    # _end_arrow_anchor_point, not below it.
     bounds = _text_box_bounds(
-        text_pattern, layout, text_width, block_height, options, height)
+        text_pattern, layout, text_width, block_height,
+        {**options, "underline_text_box": False}, height)
     underline_segment = _underline_segment(
         actual_center, right, up, text_pattern, layout, text_width,
         block_height, options, height)
     # Leader from the measured anchor to the text. Its
-    # continuation terminates on the underline when there is
-    # one, otherwise at the text-box entry -- never at the
-    # text centre behind the glyphs.
-    leader_target = _leader_text_target(
-        anchor, actual_center, right, up, bounds, underline_segment)
+    # continuation terminates at the chosen end-arrow anchor
+    # on the text box (on the underline for the bottom
+    # anchors, or at the underline crossing when the leader
+    # would cross it to reach a top or middle anchor) --
+    # never at the text centre behind the glyphs. A
+    # perimeter open/closed dot instead terminates the
+    # leader at the dot centre, placed by the first-line
+    # dot criterion; the measured end arrows of the other
+    # modes stay at their measured extremity either way.
+    perimeter_dot = (
+        mode == MODE_PERIMETER
+        and end_pattern in {"open_dot", "closed_dot"})
+    if perimeter_dot:
+        leader_target = _perimeter_dot_center(
+            actual_center, right, up, bounds, block_height, height,
+            options)
+    else:
+        leader_target = _leader_text_target(
+            leader_anchor, actual_center, right, up, bounds,
+            underline_segment, options["end_arrow_position"])
     leader_points = []
     if show_lines:
         leader_points = _add_leader_line(
-            mesh, anchor, leader_target, options, color, line_width,
-            line_height, right, up, normal)
+            mesh, leader_anchor, leader_target, options, color,
+            line_width, line_height, right, up, normal)
 
     _width, _bh, actual_center = _add_text_block(
         mesh, measured, label_center, right, up, normal, height,
@@ -4136,24 +4796,27 @@ def _make_group(state: dict, options: dict, camera) -> Group:
             start_direction = _unit(leader_points[1] - leader_points[0])
             end_direction = _unit(leader_points[-1] - leader_points[-2])
         else:
-            start_direction = _unit(leader_target - anchor)
+            start_direction = _unit(leader_target - leader_anchor)
             end_direction = start_direction
         if start_direction.length() <= 1e-9:
             start_direction = right
         if end_direction.length() <= 1e-9:
             end_direction = start_direction
-        start_terminal = (anchor, start_direction)
-        # The tip reaches the underline itself when there is
-        # one (the leader continuation already ends there),
-        # otherwise the real text-box boundary on the leader
-        # line; then it backs off by the chosen distance. For
-        # a dot the distance is to its nearest edge.
-        entry = leader_target
-        symbol_clearance = options["end_arrow_text_distance"]
-        if end_pattern in {"open_dot", "closed_dot"}:
-            symbol_clearance += 0.30 * height * options["symbol_scale"]
-        end_tip = entry - end_direction * symbol_clearance
-        end_terminal = (end_tip, -end_direction)
+        start_terminal = (leader_anchor, start_direction)
+        if perimeter_dot:
+            # The leader target already is the dot centre,
+            # left of the text at first-line height; the
+            # stored tip of a dot is its centre.
+            end_terminal = (leader_target, -end_direction)
+        else:
+            # The tip reaches the chosen anchor (the
+            # underline itself for a bottom anchor, or the
+            # underline crossing that terminated the leader),
+            # then backs off along the approach by the chosen
+            # end arrow distance.
+            end_tip = leader_target - end_direction * options[
+                "end_arrow_text_distance"]
+            end_terminal = (end_tip, -end_direction)
 
     # Terminal patterns. Frame/embrace end pattern wraps text;
     # other end patterns sit at the measured end terminal, or
@@ -4233,16 +4896,76 @@ def _selected_dimension_groups(scene):
     return result
 
 
+def _rebuild_dimension(app, viewport, target, options) -> None:
+    group, parent, index, _data = target
+    state = _guide_snapshot(app)
+    updated = _make_group(state, options,
+                          getattr(viewport, "camera", None))
+    _execute(viewport, _ReplaceGroupsCommand(
+        viewport.scene, [(parent, group, updated, index)]))
+
+
 def _move_dimension_text(app, viewport, target, delta: QVector3D) -> None:
-    group, parent, index, data = target
+    """Text only: shift the text displacement, nothing else."""
+    _group, _parent, _index, data = target
     options = _options_from_data(data)
     text_offset = _vector(options["text_offset"]) + delta
     options["text_offset"] = [text_offset.x(), text_offset.y(),
                               text_offset.z()]
+    _rebuild_dimension(app, viewport, target, options)
+
+
+def _move_dimension_start_point(app, viewport, target,
+                                delta: QVector3D) -> None:
+    """Start point only: numeric move along the reference object.
+
+    The current start point plus the Move X/Y/Z delta is
+    projected back onto the reference geometry with the same
+    projector Drag start point uses, and stored as the same
+    start point parameter, so the point stays on the measured
+    object (clamped to an arc sweep or guide segment, nearest
+    point on a perimeter loop) and the text does not move.
+    """
+    _group, _parent, _index, data = target
+    options = _options_from_data(data)
     state = _guide_snapshot(app)
-    updated = _make_group(state, options, getattr(viewport, "camera", None))
-    _execute(viewport, _ReplaceGroupsCommand(
-        viewport.scene, [(parent, group, updated, index)]))
+    geometry = _start_drag_geometry(state, options)
+    param = geometry["project"](geometry["point"] + delta)
+    if param is None:
+        raise ValueError(
+            "The start point could not be placed on its "
+            "reference object.")
+    options["start_point"] = param
+    _rebuild_dimension(app, viewport, target, options)
+
+
+def _move_dimension_whole_leader(app, viewport, target,
+                                 delta: QVector3D) -> None:
+    """Whole leader: text, leader and start point shift together.
+
+    Only the stored whole-leader displacement grows by the
+    delta; the text displacement and the start point parameter
+    on the reference object are untouched, so the relative
+    geometry of text, leader line and start point and the
+    measured value are preserved.
+    """
+    _group, _parent, _index, data = target
+    options = _options_from_data(data)
+    leader_offset = _leader_offset(options) + delta
+    options["leader_offset"] = [leader_offset.x(), leader_offset.y(),
+                                leader_offset.z()]
+    _rebuild_dimension(app, viewport, target, options)
+
+
+def _move_dimension(app, viewport, target, delta: QVector3D,
+                    mode: str) -> None:
+    """Apply a numeric Move X/Y/Z to the chosen target."""
+    if mode == "whole_leader":
+        _move_dimension_whole_leader(app, viewport, target, delta)
+    elif mode == "start_point_only":
+        _move_dimension_start_point(app, viewport, target, delta)
+    else:
+        _move_dimension_text(app, viewport, target, delta)
 
 
 def activate_dimension_text_move(app) -> None:
@@ -4255,6 +4978,43 @@ def activate_dimension_text_move(app) -> None:
     except Exception as exc:
         log.exception("Could not activate dimension-text movement")
         QMessageBox.critical(None, "Move Special Dimension Text", str(exc))
+
+
+def _drag_dimension_start(app, viewport, target, world) -> None:
+    """Store the dragged start point and rebuild the dimension.
+
+    The pointer is projected onto the reference geometry, so
+    the start arrow lands exactly on the object it measures;
+    a projection that does not move the point is ignored.
+    """
+    group, parent, index, data, geometry = target
+    param = geometry["project"](world)
+    if param is None:
+        return
+    options = _options_from_data(data)
+    options["start_point"] = param
+    state = _guide_snapshot(app)
+    moved = _start_drag_geometry(state, options)["point"]
+    if (moved - geometry["point"]).length() <= 1e-9:
+        return
+    updated = _make_group(state, options,
+                          getattr(viewport, "camera", None))
+    _execute(viewport, _ReplaceGroupsCommand(
+        viewport.scene, [(parent, group, updated, index)]))
+
+
+def activate_dimension_start_drag(app) -> None:
+    viewport = app.viewport
+    try:
+        viewport.set_active_tool(_DragStartPointTool(app))
+        viewport.setFocus()
+        viewport.flash_status(
+            "Drag the start arrow of a special dimension along "
+            "its reference object.", 4000)
+    except Exception as exc:
+        log.exception("Could not activate start point drag")
+        QMessageBox.critical(
+            None, "Drag Special Dimension Start Point", str(exc))
 
 
 def create_special_dimensions(app, selected_guides=(), panel=None,
@@ -4378,7 +5138,8 @@ def update_special_dimensions(app, panel=None, panel_options=None):
             options = _options_from_data(data)
             if selected and panel_options is not None:
                 # Apply every panel preference; content (mode,
-                # guides, prefix, note, text displacement) stays.
+                # guides, prefix, note, text displacement,
+                # start point, whole-leader displacement) stays.
                 panel_clean = _clean_options(panel_options)
                 for key in _STYLE_KEYS:
                     options[key] = copy.deepcopy(panel_clean[key])
@@ -4429,6 +5190,12 @@ def setup(app) -> None:
         "Move Special Dimension Text",
         lambda: activate_dimension_text_move(app),
         tip="Drag the label of a generated dimension to move it in the viewport.")
+    app.add_menu_action(
+        "Drag Special Dimension Start Point",
+        lambda: activate_dimension_start_drag(app),
+        tip=("Drag the start arrow of a generated dimension along "
+             "its reference object: perimeter loop, arc, circle "
+             "circumference or first guide line."))
     app.add_menu_action(
         "Update Special 3D Dimensions",
         lambda: update_special_dimensions(app, panel, panel.options()),
