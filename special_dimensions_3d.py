@@ -108,8 +108,14 @@ _JUSTIFICATION_VALUES = {value for _label, value in JUSTIFICATIONS}
 EMBRACE_MODES = (("Start and end (pair)", "pair"), ("Start only", "start_only"))
 LEADER_SHAPES = (
     ("Straight", "straight"), ("Sectionable lines", "sectionable_lines"),
-    ("Tangential curve", "tangential_curve"), ("Hidden (arrows only)", "hidden"),
+    ("Tangential curve", "tangential_curve"),
+    # The stored value stays "hidden" so groups and styles saved
+    # by earlier versions keep loading; the label names what the
+    # option does: no leader (communication) line at all.
+    ("No leader lines (arrows only)", "hidden"),
 )
+_NO_LEADER_ALIASES = {"hidden", "no_leader", "no_leader_line",
+                      "no_leader_lines", "none"}
 PLANES = (("XY", "xy"), ("XZ", "xz"), ("YZ", "yz"))
 _PLANE_VIEWS = {"xy": "top", "xz": "front", "yz": "right"}
 _VIEW_PLANES = {"top": "xy", "bottom": "xy", "front": "xz", "back": "xz",
@@ -125,7 +131,8 @@ STYLE_FILE_FORMAT = "special_dimensions_3d_style"
 _STYLE_KEYS = (
     "include_holes", "angle_style", "decimals", "font", "height",
     "extrusion", "offset", "plane", "view", "color_mode", "color",
-    "layer", "show_lines", "show_frame", "show_unit", "line_width",
+    "layer", "show_lines", "show_leader_line", "show_frame",
+    "show_unit", "line_width",
     "line_height", "leader_shape", "section_length", "section_gap",
     "curve_bulge", "curve_segments", "start_pattern", "end_pattern",
     "embrace_mode", "arrow_angle", "arrow_length_ratio",
@@ -218,6 +225,7 @@ def _default_options():
         "offset": 0.15, "text_offset": [0.0, 0.0, 0.0],
         "plane": "xy", "view": "top", "color_mode": "custom",
         "color": list(COLOR), "layer": DEFAULT_LAYER, "show_lines": True,
+        "show_leader_line": True,
         "show_frame": True, "show_unit": True, "line_width": 0.0025,
         "line_height": 0.0025, "leader_shape": "straight",
         "section_length": 0.30, "section_gap": 0.15, "curve_bulge": 0.18,
@@ -278,7 +286,8 @@ def _clean_options(raw, legacy=False):
     opts["line_uids"] = [
         str(line_uids[i]) if i < len(line_uids) and line_uids[i] else None
         for i in range(2)]
-    for key in ("include_holes", "show_lines", "show_frame", "show_unit",
+    for key in ("include_holes", "show_lines", "show_leader_line",
+                "show_frame", "show_unit",
                 "frame_fill", "start_arrow_normal_plane",
                 "end_arrow_normal_plane", "underline_text_box"):
         if key in raw:
@@ -320,9 +329,19 @@ def _clean_options(raw, legacy=False):
             opts[key] = _bounded(raw[key], fallback or 0.0025, low, high)
     opts["curve_segments"] = int(_bounded(
         raw.get("curve_segments", 24), 24, 2, 512))
-    opts["leader_shape"] = _choice(
+    leader_shape = _choice(
         raw.get("leader_shape"),
-        {value for _label, value in LEADER_SHAPES}, "straight")
+        {value for _label, value in LEADER_SHAPES} | _NO_LEADER_ALIASES,
+        "straight")
+    # "No leader lines" and its aliases all mean the stored
+    # "hidden" shape: no communication line, arrows only.
+    opts["leader_shape"] = "hidden" if leader_shape in _NO_LEADER_ALIASES \
+        else leader_shape
+    if "show_leader_line" not in raw:
+        # Groups/styles saved before the explicit checkbox: the
+        # "No leader lines" shape already meant leader off, so
+        # the checkbox loads unchecked for them.
+        opts["show_leader_line"] = opts["leader_shape"] != "hidden"
     opts["start_pattern"] = _choice(raw.get("start_pattern"),
                                     _PATTERN_VALUES, opts["start_pattern"])
     opts["end_pattern"] = _choice(raw.get("end_pattern"),
@@ -1310,8 +1329,17 @@ def _leader_draw_points(start, end, options, normal=None, up=None):
 
 def _add_leader_line(mesh, start, end, options, color, width, depth,
                      right, up, normal):
+    # Single leader call site for every mode (perimeter, arc
+    # length, radius, diameter, line angle, arc sweep): the
+    # "hidden" shape ("No leader lines") draws no communication
+    # line and no underline continuation in any of them, while
+    # text, underline, dimension geometry and terminal arrows
+    # are drawn by their own code and remain.
     shape = options.get("leader_shape", "straight")
-    if shape == "hidden":
+    if shape == "hidden" or not options.get("show_leader_line", True):
+        # Only the communication line goes: dimension geometry
+        # (angle arc included), terminal arrows, text and
+        # underline are drawn elsewhere and remain.
         return []
     points = _leader_draw_points(start, end, options, normal, up)
     if shape == "sectionable_lines":
@@ -2716,7 +2744,12 @@ class _GuidePanel(QWidget):
               "Bracket, brace, parenthesis and bar: pair or "
               "start only.")
         self.leader_shape = combo(LEADER_SHAPES, "straight")
-        field(pat_grid, 1, 0, "Leader shape", self.leader_shape)
+        field(pat_grid, 1, 0, "Leader shape", self.leader_shape,
+              "Shape of the leader (communication) line from the "
+              "measured object to the text. 'No leader lines "
+              "(arrows only)' draws no leader line in any "
+              "dimension mode, keeping the text, underline, "
+              "dimension geometry and arrows.")
         self.curve_bulge = spin(0.18, -2.0, 2.0, 2, 0.01)
         field(pat_grid, 1, 1, "Curve bulge", self.curve_bulge)
         self.curve_segments = QSpinBox(content)
@@ -2823,8 +2856,12 @@ class _GuidePanel(QWidget):
         self.layer.currentIndexChanged.connect(
             lambda _i: setattr(self, "_layer_chosen", True))
         field(set_grid, 3, 2, "Layer", self.layer)
-        self.show_lines = check("Show lines", True,
-                                "Show dimension geometry.")
+        self.show_lines = check(
+            "Show lines", True,
+            "Show dimension geometry and terminal arrows. "
+            "Unchecking hides both; to remove only the leader "
+            "line and keep the arc and arrows, leave this "
+            "checked and uncheck 'Show leader line'.")
         set_grid.addWidget(self.show_lines, 4, 0)
         self.frame_fill_button = QPushButton(content)
         self.frame_fill_button.clicked.connect(self._choose_fill_color)
@@ -2832,6 +2869,15 @@ class _GuidePanel(QWidget):
         self.show_frame = check("Show frame", True,
                                 "Show orange frame for created dimension.")
         set_grid.addWidget(self.show_frame, 4, 2)
+        self.show_leader_line = check(
+            "Show leader line", True,
+            "Show only the leader (communication) line from the "
+            "measured object to the text. Unchecking removes "
+            "just that line, keeping the dimension geometry "
+            "(angle arc included), terminal arrows, text and "
+            "underline. Independent of Leader shape and of "
+            "Show lines.")
+        set_grid.addWidget(self.show_leader_line, 5, 0)
         self.frame_fill_clearance = spin(0.30, 0.0, 100.0, 2, 0.05)
         field(set_grid, 5, 1, "Frame fill clearance",
               self.frame_fill_clearance,
@@ -3129,6 +3175,7 @@ class _GuidePanel(QWidget):
             "color": list(self._color),
             "layer": self.layer.currentData() or DEFAULT_LAYER,
             "show_lines": self.show_lines.isChecked(),
+            "show_leader_line": self.show_leader_line.isChecked(),
             "show_frame": self.show_frame.isChecked(),
             "show_unit": self.show_unit.isChecked(),
             "line_width": self.line_width.value() * factor,
@@ -3184,6 +3231,7 @@ class _GuidePanel(QWidget):
         set_combo(self.layer, opts["layer"])
         self._layer_chosen = True
         self.show_lines.setChecked(opts["show_lines"])
+        self.show_leader_line.setChecked(opts["show_leader_line"])
         self.show_frame.setChecked(opts["show_frame"])
         self.show_unit.setChecked(opts["show_unit"])
         self.line_width.setValue(self._to_model(opts["line_width"] or 0.0025))
